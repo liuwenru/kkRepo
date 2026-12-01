@@ -17,6 +17,38 @@ final class NpmPackumentResponseWriter {
   private NpmPackumentResponseWriter() {
   }
 
+  @SuppressWarnings("unchecked")
+  static byte[] writeManifest(
+      ObjectMapper mapper,
+      Map<String, Object> packageRoot,
+      NpmMinimumReleaseAge.Analysis analysis,
+      Instant evaluatedAt,
+      NpmPackageId packageId,
+      String repositoryBaseUrl,
+      String selector) {
+    Map<String, Object> versions = NpmMetadata.versions(packageRoot);
+    String version = selector;
+    if (!versions.containsKey(selector)) {
+      Map<String, Object> tags = analysis == null ? NpmMetadata.distTags(packageRoot)
+          : analysis.filteredDistTags(packageRoot, evaluatedAt);
+      version = NpmMetadata.stringValue(tags.get(selector), null);
+    }
+    if (version == null || !(versions.get(version) instanceof Map<?, ?> manifest)
+        || (analysis != null && !analysis.eligibility(version, evaluatedAt).eligible())) {
+      throw new NpmExceptions.NpmNotFoundException(
+          "Version '" + selector + "' of package '" + packageId.id() + "' not found");
+    }
+    try (ByteArrayBuilder output = new ByteArrayBuilder();
+         JsonGenerator generator = mapper.getFactory().createGenerator(output)) {
+      writeVersion(mapper, generator, (Map<String, Object>) manifest,
+          NpmPackumentVariant.FULL, packageId, repositoryBaseUrl);
+      generator.flush();
+      return output.toByteArray();
+    } catch (IOException e) {
+      throw new IllegalStateException("Failed to serialize npm version manifest", e);
+    }
+  }
+
   static byte[] write(
       ObjectMapper mapper,
       Map<String, Object> packageRoot,

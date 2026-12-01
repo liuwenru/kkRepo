@@ -108,6 +108,40 @@ class NpmProxyRuntimeTest {
   }
 
   @Test
+  void versionMissOnColdProxyStillStoresPackumentAndDoesNotPoisonPackageCache() throws Exception {
+    Fixture fixture = fixture();
+    RepositoryRuntime runtime = runtime(60, 7L);
+    String base = "https://packages.example/repository/npm-proxy";
+    when(fixture.cache.find(eq(10L), eq("demo"), any())).thenReturn(Optional.empty());
+    when(fixture.registry.forBlobStoreId(7L)).thenReturn(fixture.storage);
+    respond(fixture.fetcher, new HttpRemoteFetcher.Result(
+        200, Map.of("Content-Type", "application/json"), new ByteArrayInputStream("""
+            {"name":"demo","dist-tags":{"latest":"1.0.0"},"versions":{
+              "1.0.0":{"name":"demo","version":"1.0.0",
+                "dist":{"tarball":"https://registry.npmjs.org/demo/-/demo-1.0.0.tgz"}}
+            }}
+            """.getBytes(StandardCharsets.UTF_8))));
+    when(fixture.writer.writePackageRoot(
+        eq(runtime), eq(fixture.storage), eq(7L), eq(PACKAGE), any(), eq("proxy"), isNull(), any()))
+        .thenReturn(stored("demo", "package-root", "application/json"));
+    NpmPath missing = new NpmPath(NpmPath.Kind.PACKAGE_VERSION, "demo/0.0.0", PACKAGE, "0.0.0", null, null, null);
+
+    assertThrows(NpmExceptions.NpmNotFoundException.class, () -> fixture.service.get(runtime, missing, base, false));
+    verify(fixture.writer).writePackageRoot(
+        eq(runtime), eq(fixture.storage), eq(7L), eq(PACKAGE), any(), eq("proxy"), isNull(), any());
+    verify(fixture.negativeCache, never()).rememberNotFound(runtime, "demo");
+
+    when(fixture.cache.find(eq(10L), eq("demo"), any())).thenReturn(Optional.of(
+        snapshot("demo", Instant.now(), "package-root", Map.of())));
+    MavenResponse cached = MavenResponse.noBody(200);
+    when(fixture.hosted.getPackage(runtime, PACKAGE, base, true, NpmPackumentVariant.FULL, "1.0.0"))
+        .thenReturn(cached);
+    NpmPath exact = new NpmPath(NpmPath.Kind.PACKAGE_VERSION, "demo/1.0.0", PACKAGE, "1.0.0", null, null, null);
+    assertSame(cached, fixture.service.get(runtime, exact, base, true));
+    verify(fixture.fetcher).fetchWithBodyRetry(any(), anyString(), any());
+  }
+
+  @Test
   void minimumReleaseAgeFiltersPackumentRewindsLatestAndRequestsFullMetadata() throws Exception {
     Instant now = Instant.parse("2026-07-19T12:00:00Z");
     Fixture fixture = fixture(Clock.fixed(now, ZoneOffset.UTC));

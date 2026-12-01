@@ -131,7 +131,7 @@ public class NpmHostedService {
       throw new IllegalStateException("NpmHostedService.get called on non-hosted " + runtime.name());
     }
     if (path.isPackageMetadata()) {
-      return getPackage(runtime, path.packageId(), repositoryBaseUrl, headOnly, variant);
+      return getPackage(runtime, path.packageId(), repositoryBaseUrl, headOnly, variant, path.packageVersion());
     }
     if (path.isTarball()) {
       return getTarball(runtime, path.packageId(), path.readTarballName(), headOnly);
@@ -464,6 +464,16 @@ public class NpmHostedService {
       String repositoryBaseUrl,
       boolean headOnly,
       NpmPackumentVariant variant) {
+    return getPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant, null);
+  }
+
+  MavenResponse getPackage(
+      RepositoryRuntime runtime,
+      NpmPackageId packageId,
+      String repositoryBaseUrl,
+      boolean headOnly,
+      NpmPackumentVariant variant,
+      String selector) {
     CachedAssetMetadata metadata = assetMetadataCache.find(
         runtime.id(),
         packageId.id(),
@@ -478,9 +488,11 @@ public class NpmHostedService {
       // Proxy caches use this reader too, and must retain the upstream suffix instead.
       NpmMetadata.rewriteTarballUrls(packageRoot, packageId, repositoryBaseUrl, false);
     }
-    byte[] bytes = NpmPackumentResponseWriter.write(
-        mapper, packageRoot, null, null, variant, packageId,
-        runtime.isHosted() ? null : repositoryBaseUrl);
+    String responseBaseUrl = runtime.isHosted() ? null : repositoryBaseUrl;
+    byte[] bytes = selector == null
+        ? NpmPackumentResponseWriter.write(mapper, packageRoot, null, null, variant, packageId, responseBaseUrl)
+        : NpmPackumentResponseWriter.writeManifest(
+            mapper, packageRoot, null, null, packageId, responseBaseUrl, selector);
     AssetBlobRecord blob = metadata.toBlobRecord();
     if (downloadPolicy != null) {
       downloadPolicy.beforeReadFromRepository(

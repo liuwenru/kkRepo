@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -124,6 +125,49 @@ class NpmPackumentResponseWriterTest {
     assertEquals(
         BASE + "/demo/-/demo-1.0.0.tgz",
         tarball(((Map<?, ?>) rewritten.get("versions")).get("1.0.0")));
+  }
+
+  @Test
+  void writesFullScopedManifestAndPreservesSignatureMetadata() throws Exception {
+    String name = "@example/demo";
+    NpmPackageId scoped = NpmPackageId.parse(name);
+    String upstream = "https://registry.npmjs.org/@example/demo/-/signed/demo-1.0.0.tgz";
+    var signatures = List.of(Map.of("keyid", "SHA256:key", "sig", "signature"));
+    Map<String, Object> root = Map.of(
+        "dist-tags", Map.of("stable", "1.0.0"),
+        "versions", Map.of("1.0.0", Map.of(
+            "name", name, "version", "1.0.0", "readme", "full version readme",
+            "dist", Map.of("tarball", upstream, "integrity", "sha512-digest", "signatures", signatures))));
+
+    byte[] exact = NpmPackumentResponseWriter.writeManifest(mapper, root, null, NOW, scoped, BASE, "1.0.0");
+    byte[] tagged = NpmPackumentResponseWriter.writeManifest(mapper, root, null, NOW, scoped, BASE, "stable");
+    var document = mapper.readTree(exact);
+    assertEquals(document, mapper.readTree(tagged));
+    assertEquals(name, document.path("name").asText());
+    assertEquals("1.0.0", document.path("version").asText());
+    assertEquals("full version readme", document.path("readme").asText());
+    assertFalse(document.has("versions"));
+    assertEquals(BASE + "/@example/demo/-/signed/demo-1.0.0.tgz", document.at("/dist/tarball").asText());
+    assertEquals("sha512-digest", document.at("/dist/integrity").asText());
+    assertEquals(mapper.valueToTree(signatures), document.at("/dist/signatures"));
+  }
+
+  @Test
+  void manifestUsesPolicyFilteredTagsAndDoesNotExposeHiddenVersions() throws Exception {
+    Map<String, Object> root = packument();
+    NpmMetadata.distTags(root).put("dangling", "0.0.0");
+    NpmMinimumReleaseAge.Analysis analysis = NpmMinimumReleaseAge.analyze(root, 60);
+
+    assertThrows(NpmExceptions.NpmNotFoundException.class, () -> NpmPackumentResponseWriter.writeManifest(
+        mapper, root, null, NOW, PACKAGE, BASE, "dangling"));
+    assertThrows(NpmExceptions.NpmNotFoundException.class, () -> NpmPackumentResponseWriter.writeManifest(
+        mapper, root, analysis, NOW, PACKAGE, BASE, "1.1.0"));
+    var latest = mapper.readTree(NpmPackumentResponseWriter.writeManifest(
+        mapper, root, analysis, NOW, PACKAGE, BASE, "latest"));
+    assertEquals("1.0.0", latest.path("version").asText());
+    var afterMaturity = mapper.readTree(NpmPackumentResponseWriter.writeManifest(
+        mapper, root, analysis, NOW.plusSeconds(1801), PACKAGE, BASE, "latest"));
+    assertEquals("1.1.0", afterMaturity.path("version").asText());
   }
 
   @Test

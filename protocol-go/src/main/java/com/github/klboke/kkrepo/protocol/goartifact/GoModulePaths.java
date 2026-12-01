@@ -108,12 +108,17 @@ public final class GoModulePaths {
 
   private static Integer suffixMajor(String module) {
     String leaf = module.substring(module.lastIndexOf('/') + 1);
-    if (module.startsWith("gopkg.in/") && leaf.endsWith("-unstable")) {
-      leaf = leaf.substring(0, leaf.length() - "-unstable".length());
-    }
-    String candidate = leaf.startsWith("v") ? leaf.substring(1) : null;
-    if (candidate == null && module.startsWith("gopkg.in/") && leaf.contains(".v")) {
-      candidate = leaf.substring(leaf.lastIndexOf(".v") + 2);
+    String candidate;
+    if (module.startsWith("gopkg.in/")) {
+      // gopkg.in only uses the ".vN" suffix (golang.org/x/mod/module splitGopkgIn); a leaf that merely
+      // starts with "v", such as "validator.v8", must not be parsed as a "/vN" path major.
+      if (leaf.endsWith("-unstable")) {
+        leaf = leaf.substring(0, leaf.length() - "-unstable".length());
+      }
+      int marker = leaf.lastIndexOf(".v");
+      candidate = marker < 0 ? null : leaf.substring(marker + 2);
+    } else {
+      candidate = leaf.startsWith("v") ? leaf.substring(1) : null;
     }
     if (candidate == null || candidate.isEmpty() || !candidate.chars().allMatch(Character::isDigit)) {
       return null;

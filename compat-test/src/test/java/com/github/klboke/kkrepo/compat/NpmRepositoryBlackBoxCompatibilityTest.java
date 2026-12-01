@@ -815,6 +815,58 @@ class NpmRepositoryBlackBoxCompatibilityTest {
   }
 
   @Test
+  void versionRoutesExposeNpmManifestsForCorepack() throws Exception {
+    CompatConfig config = CompatConfig.load();
+    assumeTrue(config.configured(), "Set both Nexus and kkRepo endpoints to run npm compatibility");
+
+    // Compare the reference response shape without requiring Nexus to implement the npm registry contract.
+    reportReferenceVersionShape(config.nexusProxy());
+    reportReferenceVersionShape(config.nexusGroup());
+    for (Endpoint endpoint : List.of(config.nexusPlusProxy(), config.nexusPlusGroup())) {
+      assertVersionManifest(endpoint, "pnpm", "10.11.0");
+      assertVersionManifest(endpoint, "@yarnpkg/cli-dist", "4.9.2");
+    }
+  }
+
+  private static void reportReferenceVersionShape(Endpoint endpoint) throws Exception {
+    Exchange response = get(endpoint, "pnpm/10.11.0");
+    boolean manifest = response.status() == 200 && MAPPER.readTree(response.body()).has("dist");
+    System.out.printf("Nexus %s GET pnpm/10.11.0: HTTP %d, single-version manifest=%s%n",
+        endpoint.repository(), response.status(), manifest);
+  }
+
+  private static void assertVersionManifest(Endpoint endpoint, String packageName, String version) throws Exception {
+    String path = packageName + "/" + version;
+    Exchange get = get(endpoint, path);
+    assertEquals(200, get.status(), path);
+    var manifest = MAPPER.readTree(get.body());
+    assertEquals(packageName, manifest.path("name").asText());
+    assertEquals(version, manifest.path("version").asText());
+    assertFalse(manifest.has("versions"));
+    var dist = manifest.path("dist");
+    assertTrue(dist.path("tarball").asText().startsWith(endpoint.repositoryUrl()));
+    assertTrue(dist.path("signatures").isArray() && !dist.path("signatures").isEmpty());
+    assertTrue(dist.path("integrity").asText().startsWith("sha512-"));
+
+    Exchange head = head(endpoint, path);
+    assertEquals(get.status(), head.status());
+    assertEquals(get.contentLength(), head.contentLength());
+    assertEquals(get.contentType(), head.contentType());
+    assertEquals(0, head.body().length);
+    assertEquals(404, get(endpoint, packageName + "/0.0.0-kkrepo-missing").status());
+
+    Exchange packument = get(endpoint, packageName);
+    assertEquals(200, packument.status());
+    var root = MAPPER.readTree(packument.body());
+    assertEquals(root.path("versions").path(version).path("dist"), dist);
+    Exchange latest = get(endpoint, packageName + "/latest");
+    assertEquals(200, latest.status());
+    String latestVersion = root.path("dist-tags").path("latest").asText();
+    assertFalse(latestVersion.isBlank());
+    assertEquals(latestVersion, MAPPER.readTree(latest.body()).path("version").asText());
+  }
+
+  @Test
   void whoamiMatchesNexusWhenConfigured() throws Exception {
     CompatConfig config = CompatConfig.load();
     assumeTrue(config.configured(),

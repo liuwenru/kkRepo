@@ -71,7 +71,7 @@ public class NpmGroupService {
     }
     return switch (path.kind()) {
       case PACKAGE_ROOT, PACKAGE_VERSION -> getMergedPackageRoot(group, path.packageId(), repositoryBaseUrl, headOnly,
-          variant);
+          variant, path.packageVersion());
       case TARBALL -> firstWin(group, path, repositoryBaseUrl, headOnly);
       case DIST_TAGS -> getMergedDistTags(group, path.packageId(), headOnly);
       default -> throw new NpmExceptions.NpmNotFoundException(path.rawPath());
@@ -83,11 +83,21 @@ public class NpmGroupService {
       NpmPackageId packageId,
       String repositoryBaseUrl,
       boolean headOnly,
-      NpmPackumentVariant variant) {
-    PackageRootContent content = getOrBuildPackageRoot(group, packageId, variant, Instant.now());
-    return packageRootResponse(
-        packageId, repositoryBaseUrl, content.packageRoot(), content.lastModified(), headOnly,
-        variant, content.minimumReleaseAgeValidUntil());
+      NpmPackumentVariant variant,
+      String selector) {
+    PackageRootContent content = getOrBuildPackageRoot(group, packageId,
+        selector == null ? variant : NpmPackumentVariant.FULL, Instant.now());
+    byte[] bytes = selector == null
+        ? NpmPackumentResponseWriter.write(
+            mapper, content.packageRoot(), null, null, variant, packageId, repositoryBaseUrl)
+        : NpmPackumentResponseWriter.writeManifest(
+            mapper, content.packageRoot(), null, null, packageId, repositoryBaseUrl, selector);
+    MavenResponse response = headOnly
+        ? MavenResponse.noBody(200, bytes.length, NpmResponseSupport.JSON, null, content.lastModified())
+        : MavenResponse.ok(new ByteArrayInputStream(bytes), bytes.length,
+            NpmResponseSupport.JSON, null, content.lastModified());
+    return response.withInternalAttribute(
+        NpmProxyService.POLICY_VALID_UNTIL_CONTEXT, content.minimumReleaseAgeValidUntil());
   }
 
   private PackageRootContent getOrBuildPackageRoot(
@@ -214,24 +224,6 @@ public class NpmGroupService {
     Map<String, Object> merged = roots.size() == 1 ? roots.get(0) : NpmMetadata.merge(roots);
     return new MergedPackageRoot(
         merged, NpmResponseSupport.write(mapper, merged), minimumReleaseAgeValidUntil);
-  }
-
-  private MavenResponse packageRootResponse(
-      NpmPackageId packageId,
-      String repositoryBaseUrl,
-      Map<String, Object> packageRoot,
-      Instant lastModified,
-      boolean headOnly,
-      NpmPackumentVariant variant,
-      Instant minimumReleaseAgeValidUntil) {
-    byte[] bytes = NpmPackumentResponseWriter.write(
-        mapper, packageRoot, null, null, variant, packageId, repositoryBaseUrl);
-    MavenResponse response = headOnly
-        ? MavenResponse.noBody(200, bytes.length, NpmResponseSupport.JSON, null, lastModified)
-        : MavenResponse.ok(new ByteArrayInputStream(bytes), bytes.length,
-            NpmResponseSupport.JSON, null, lastModified);
-    return response.withInternalAttribute(
-        NpmProxyService.POLICY_VALID_UNTIL_CONTEXT, minimumReleaseAgeValidUntil);
   }
 
   private MavenResponse getMergedDistTags(RepositoryRuntime group, NpmPackageId packageId, boolean headOnly) {

@@ -181,7 +181,8 @@ public class NpmProxyService {
       throw new IllegalStateException("NpmProxyService.get called on non-proxy " + runtime.name());
     }
     return switch (path.kind()) {
-      case PACKAGE_ROOT, PACKAGE_VERSION -> getPackage(runtime, path.packageId(), repositoryBaseUrl, headOnly, variant);
+      case PACKAGE_ROOT, PACKAGE_VERSION -> getPackage(
+          runtime, path.packageId(), repositoryBaseUrl, headOnly, variant, path.packageVersion());
       // Revision suffixes belong to hosted DELETE routes; in proxy GET/HEAD they are URL data.
       case TARBALL -> getTarball(runtime, path.packageId(), path.readTarballName(), path.rawPath(), headOnly);
       case DIST_TAGS -> getDistTags(runtime, path.packageId(), headOnly);
@@ -234,27 +235,52 @@ public class NpmProxyService {
       String repositoryBaseUrl,
       boolean headOnly,
       NpmPackumentVariant variant) {
+    return getPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant, null);
+  }
+
+  private MavenResponse getPackage(
+      RepositoryRuntime runtime,
+      NpmPackageId packageId,
+      String repositoryBaseUrl,
+      boolean headOnly,
+      NpmPackumentVariant variant,
+      String selector) {
     if (runtime.minimumReleaseAgeEnabled()) {
       PolicyPackage resolved = resolvePolicyPackage(runtime, packageId, clock.instant());
-      return policyPackageResponse(runtime, packageId, repositoryBaseUrl, resolved, headOnly, variant);
+      return policyPackageResponse(runtime, packageId, repositoryBaseUrl, resolved, headOnly, variant, selector);
     }
     String path = packageId.id();
     Optional<CachedAssetMetadata> cached = lookupCached(runtime, path);
     Instant now = clock.instant();
     if (cached.isPresent()
         && isFresh(runtime, cached.get(), runtime.metadataMaxAgeMinutesOrDefault(), now, NexusCacheType.METADATA)) {
-      return hosted.getPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant);
+      return readCachedPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant, selector);
     }
     if (negativeCache.isNotFoundCached(runtime, path)) {
       throw new NpmExceptions.NpmNotFoundException("Package '" + packageId.id() + "' not found");
     }
     if (proxyStateDao.isBlocked(runtime.id(), now)) {
-      if (cached.isPresent()) return hosted.getPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant);
+      if (cached.isPresent()) {
+        return readCachedPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant, selector);
+      }
       throw new NpmExceptions.BadUpstreamException("Upstream temporarily blocked: " + runtime.proxyRemoteUrl());
     }
-    PackageFetch fetched = fetchAndCachePackage(runtime, packageId, repositoryBaseUrl, cached, headOnly, variant, now);
+    PackageFetch fetched = fetchAndCachePackage(
+        runtime, packageId, repositoryBaseUrl, cached, headOnly, variant, selector, now);
     return fetched.response() == null
-        ? hosted.getPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant) : fetched.response();
+        ? readCachedPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant, selector) : fetched.response();
+  }
+
+  private MavenResponse readCachedPackage(
+      RepositoryRuntime runtime,
+      NpmPackageId packageId,
+      String repositoryBaseUrl,
+      boolean headOnly,
+      NpmPackumentVariant variant,
+      String selector) {
+    return selector == null
+        ? hosted.getPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant)
+        : hosted.getPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant, selector);
   }
 
   public MavenResponse getDistTags(RepositoryRuntime runtime, NpmPackageId packageId, boolean headOnly) {
@@ -452,22 +478,26 @@ public class NpmProxyService {
       String repositoryBaseUrl,
       PolicyPackage resolved,
       boolean headOnly,
-      NpmPackumentVariant variant) {
-    byte[] bytes = releaseAgeCache.response(
-        resolved.metadata(),
-        runtime.minimumReleaseAgeMinutesOrDefault(),
-        resolved.analysis(),
-        resolved.evaluatedAt(),
-        "package-" + variant.name(),
-        repositoryBaseUrl,
-        () -> NpmPackumentResponseWriter.write(
-            mapper,
-            resolved.root().get(),
+      NpmPackumentVariant variant,
+      String selector) {
+    byte[] bytes = selector == null
+        ? releaseAgeCache.response(
+            resolved.metadata(),
+            runtime.minimumReleaseAgeMinutesOrDefault(),
             resolved.analysis(),
             resolved.evaluatedAt(),
-            variant,
-            packageId,
-            repositoryBaseUrl));
+            "package-" + variant.name(),
+            repositoryBaseUrl,
+            () -> NpmPackumentResponseWriter.write(
+                mapper,
+                resolved.root().get(),
+                resolved.analysis(),
+                resolved.evaluatedAt(),
+                variant,
+                packageId,
+                repositoryBaseUrl))
+        : NpmPackumentResponseWriter.writeManifest(mapper, resolved.root().get(), resolved.analysis(),
+            resolved.evaluatedAt(), packageId, repositoryBaseUrl, selector);
     MavenResponse response = headOnly
         ? MavenResponse.noBody(
             200, bytes.length, NpmResponseSupport.JSON, null, resolved.lastModified())
@@ -782,6 +812,7 @@ public class NpmProxyService {
       Optional<CachedAssetMetadata> cached,
       boolean headOnly,
       NpmPackumentVariant variant,
+      String selector,
       Instant now) {
     String url = buildRemoteUrl(runtime.proxyRemoteUrl(), remotePackagePath(packageId));
     Conditional conditional = conditional(cached);
@@ -807,12 +838,14 @@ public class NpmProxyService {
         if (status >= 200 && status < 300) {
           negativeCache.invalidate(runtime, packageId.id());
           CachedPackage stored = persistPackage(runtime, packageId, result, now);
-          return new PackageFetch(packageResponse(packageId, repositoryBaseUrl, stored, headOnly, variant), true);
+          return new PackageFetch(
+              packageResponse(packageId, repositoryBaseUrl, stored, headOnly, variant, selector), true);
         }
         if (status == 404 || status == 410) {
           proxyStateDao.recordSuccess(runtime.id(), now);
           if (cached.isPresent()) {
-            return new PackageFetch(hosted.getPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant), false);
+            return new PackageFetch(
+                readCachedPackage(runtime, packageId, repositoryBaseUrl, headOnly, variant, selector), false);
           }
           if (status == 404) negativeCache.rememberNotFound(runtime, packageId.id());
           throw new NpmExceptions.NpmNotFoundException("Package '" + packageId.id() + "' not found");
@@ -880,15 +913,13 @@ public class NpmProxyService {
       String repositoryBaseUrl,
       CachedPackage stored,
       boolean headOnly,
-      NpmPackumentVariant variant) {
-    byte[] bytes = NpmPackumentResponseWriter.write(
-        mapper,
-        stored.packageRoot(),
-        null,
-        null,
-        variant,
-        packageId,
-        repositoryBaseUrl);
+      NpmPackumentVariant variant,
+      String selector) {
+    byte[] bytes = selector == null
+        ? NpmPackumentResponseWriter.write(
+            mapper, stored.packageRoot(), null, null, variant, packageId, repositoryBaseUrl)
+        : NpmPackumentResponseWriter.writeManifest(
+            mapper, stored.packageRoot(), null, null, packageId, repositoryBaseUrl, selector);
     if (headOnly) {
       return MavenResponse.noBody(200, bytes.length, NpmResponseSupport.JSON, null, stored.lastModified());
     }
@@ -925,7 +956,7 @@ public class NpmProxyService {
         return Optional.empty();
       }
       PackageFetch fetched = fetchAndCachePackage(runtime, packageId, runtime.name(), metadata,
-          true, NpmPackumentVariant.FULL, now);
+          true, NpmPackumentVariant.FULL, null, now);
       if (!fetched.revalidated()) return Optional.empty();
     } catch (NpmExceptions.NpmNotFoundException | NpmExceptions.BadUpstreamException unavailableMetadata) {
       return Optional.empty();

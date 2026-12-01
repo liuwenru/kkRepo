@@ -103,6 +103,29 @@ class NpmGroupServiceCacheTest {
   }
 
   @Test
+  void versionDocumentReusesFullPackumentCacheEvenForInstallMediaType() throws IOException {
+    Fixture fixture = fixture();
+    NpmGroupService service = fixture.groupService();
+    RepositoryRuntime member = runtime(11L, "npm-hosted", RepositoryType.HOSTED, List.of());
+    RepositoryRuntime group = runtime(12L, "npm-group", RepositoryType.GROUP, List.of(member));
+    NpmPackageId packageId = NpmPackageId.parse("@example/demo");
+    NpmPath version = new NpmPath(
+        NpmPath.Kind.PACKAGE_VERSION, packageId.id() + "/1.0.0", packageId, "1.0.0", null, null, null);
+    NpmPath root = new NpmPath(NpmPath.Kind.PACKAGE_ROOT, packageId.id(), packageId, null, null, null, null);
+    String base = "https://packages.example/repository/npm-group";
+
+    String json = body(service.get(group, version, base, false, NpmPackumentVariant.INSTALL_V1));
+    var manifest = new ObjectMapper().readTree(json);
+    assertEquals("1.0.0", manifest.path("version").asText());
+    assertTrue(manifest.has("readme"));
+    assertFalse(manifest.has("versions"));
+    assertEquals(base + "/" + packageId.tarballPath("demo-1.0.0.tgz"), manifest.at("/dist/tarball").asText());
+    assertTrue(new ObjectMapper().readTree(body(service.get(group, root, base, false))).has("versions"));
+    assertEquals(1, fixture.hosted.calls.get());
+    assertEquals(1, fixture.storage.puts.get());
+  }
+
+  @Test
   void installV1PackageRootIsAbbreviatedAndCachedSeparately() throws IOException {
     Fixture fixture = fixture();
     NpmGroupService groupService = fixture.groupService();
